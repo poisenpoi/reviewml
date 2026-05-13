@@ -86,30 +86,36 @@ def reduce_mem_usage(df, name="dataframe"):
     start_mem = df.memory_usage(deep=True).sum() / 1024**2
     print(f"{name} memory before: {start_mem:.2f} MB")
 
-    for col in df.columns:
-        col_type = df[col].dtype
+    numeric_cols = df.select_dtypes(include=[np.number]).columns
+    if len(numeric_cols) > 0:
+        # One vectorized pass instead of per-column .min()/.max() calls.
+        col_min = df[numeric_cols].min()
+        col_max = df[numeric_cols].max()
 
-        if col_type == object:
-            continue
+        int8_min, int8_max = np.iinfo(np.int8).min, np.iinfo(np.int8).max
+        int16_min, int16_max = np.iinfo(np.int16).min, np.iinfo(np.int16).max
+        int32_min, int32_max = np.iinfo(np.int32).min, np.iinfo(np.int32).max
 
-        c_min = df[col].min()
-        c_max = df[col].max()
+        for col in numeric_cols:
+            c_min = col_min[col]
+            c_max = col_max[col]
 
-        if pd.isna(c_min) or pd.isna(c_max):
-            continue
+            if pd.isna(c_min) or pd.isna(c_max):
+                continue
 
-        if str(col_type).startswith("int"):
-            if c_min >= np.iinfo(np.int8).min and c_max <= np.iinfo(np.int8).max:
-                df[col] = df[col].astype(np.int8)
-            elif c_min >= np.iinfo(np.int16).min and c_max <= np.iinfo(np.int16).max:
-                df[col] = df[col].astype(np.int16)
-            elif c_min >= np.iinfo(np.int32).min and c_max <= np.iinfo(np.int32).max:
-                df[col] = df[col].astype(np.int32)
-            else:
-                df[col] = df[col].astype(np.int64)
+            col_type = df[col].dtype
 
-        elif str(col_type).startswith("float"):
-            df[col] = df[col].astype(np.float32)
+            if pd.api.types.is_integer_dtype(col_type):
+                if c_min >= int8_min and c_max <= int8_max:
+                    df[col] = df[col].astype(np.int8)
+                elif c_min >= int16_min and c_max <= int16_max:
+                    df[col] = df[col].astype(np.int16)
+                elif c_min >= int32_min and c_max <= int32_max:
+                    df[col] = df[col].astype(np.int32)
+                else:
+                    df[col] = df[col].astype(np.int64)
+            elif pd.api.types.is_float_dtype(col_type):
+                df[col] = df[col].astype(np.float32)
 
     end_mem = df.memory_usage(deep=True).sum() / 1024**2
     print(f"{name} memory after: {end_mem:.2f} MB")
@@ -304,13 +310,14 @@ print("Sorted dataframe shape:", all_df.shape)
 # 11. Add time-aware features
 # =========================
 
-all_df["delta_t"] = all_df.groupby("entity_id")["TransactionDT"].diff()
-all_df["delta_t"] = all_df["delta_t"].fillna(0)
-all_df["delta_t"] = all_df["delta_t"].clip(lower=0)
-all_df["delta_t"] = np.log1p(all_df["delta_t"]).astype(np.float32)
+# Reuse a single groupby for diff/cumcount/cumsum — avoids rebuilding group state.
+group = all_df.groupby("entity_id", sort=False)
 
-all_df["entity_tx_count"] = all_df.groupby("entity_id").cumcount().astype(np.float32)
-all_df["entity_tx_count"] = np.log1p(all_df["entity_tx_count"]).astype(np.float32)
+delta_t = group["TransactionDT"].diff().fillna(0).clip(lower=0)
+all_df["delta_t"] = np.log1p(delta_t).astype(np.float32)
+
+cumcount = group.cumcount()
+all_df["entity_tx_count"] = np.log1p(cumcount).astype(np.float32)
 
 # =========================
 # 11B. Extra leakage-safe feature engineering
@@ -319,9 +326,7 @@ all_df["entity_tx_count"] = np.log1p(all_df["entity_tx_count"]).astype(np.float3
 if "TransactionAmt" in all_df.columns:
     amt = all_df["TransactionAmt"].astype(np.float32)
 
-    group = all_df.groupby("entity_id", sort=False)
-
-    all_df["entity_prev_tx_count"] = group.cumcount().astype(np.float32)
+    all_df["entity_prev_tx_count"] = cumcount.astype(np.float32)
 
     prev_sum = group["TransactionAmt"].cumsum() - amt
     prev_count = all_df["entity_prev_tx_count"].replace(0, np.nan)
@@ -421,29 +426,21 @@ is_test_array = all_df["is_test"].values
 train_positions_all = np.where(is_test_array == 0)[0]
 test_positions = np.where(is_test_array == 1)[0]
 
-train_times = all_df.loc[train_positions_all, "TransactionDT"].values
+# Pull the timestamps once and reuse for every mask / quantile.
+train_times = all_df["TransactionDT"].values[train_positions_all]
 
 cutoff_train = np.quantile(train_times, 0.70)
 cutoff_val = np.quantile(train_times, 0.80)
 cutoff_cal = np.quantile(train_times, 0.90)
 
-train_positions = train_positions_all[
-    all_df.loc[train_positions_all, "TransactionDT"].values < cutoff_train
-]
-
+train_positions = train_positions_all[train_times < cutoff_train]
 val_positions = train_positions_all[
-    (all_df.loc[train_positions_all, "TransactionDT"].values >= cutoff_train) &
-    (all_df.loc[train_positions_all, "TransactionDT"].values < cutoff_val)
+    (train_times >= cutoff_train) & (train_times < cutoff_val)
 ]
-
 cal_positions = train_positions_all[
-    (all_df.loc[train_positions_all, "TransactionDT"].values >= cutoff_val) &
-    (all_df.loc[train_positions_all, "TransactionDT"].values < cutoff_cal)
+    (train_times >= cutoff_val) & (train_times < cutoff_cal)
 ]
-
-holdout_positions = train_positions_all[
-    all_df.loc[train_positions_all, "TransactionDT"].values >= cutoff_cal
-]
+holdout_positions = train_positions_all[train_times >= cutoff_cal]
 
 print("Train samples:", len(train_positions))
 print("Validation samples:", len(val_positions))
@@ -465,10 +462,11 @@ print("Holdout fraud rate:", all_df.loc[holdout_positions, "isFraud"].mean())
 cat_cardinalities = []
 
 for col in cat_cols:
-    all_df[col] = all_df[col].astype("string").fillna("__missing__")
-    codes, uniques = pd.factorize(all_df[col], sort=False)
+    series = all_df[col].astype("string").fillna("__missing__")
+    codes, uniques = pd.factorize(series, sort=False)
 
-    all_df[col] = codes.astype(np.int32) + 1
+    # codes + 1 keeps 0 reserved for padding; cast once.
+    all_df[col] = (codes + 1).astype(np.int32)
     cat_cardinalities.append(len(uniques) + 1)
 
 print("Total categorical cardinalities:", len(cat_cardinalities))
@@ -480,27 +478,43 @@ print("Max cardinality:", max(cat_cardinalities) if cat_cardinalities else None)
 # Important:
 # Scale using the training split only, not validation or test.
 
-for col in num_cols:
+# Vectorized numerical preprocessing: one pass over the entire block instead of
+# len(num_cols) full-column scans for to_numeric / .loc[].median() / .mean() / .std().
+
+# Coerce any non-numeric columns to numeric in place (numeric ones are untouched).
+non_numeric_num_cols = [
+    c for c in num_cols if not pd.api.types.is_numeric_dtype(all_df[c])
+]
+for col in non_numeric_num_cols:
     all_df[col] = pd.to_numeric(all_df[col], errors="coerce")
-    all_df[col] = all_df[col].replace([np.inf, -np.inf], np.nan)
 
-    median = all_df.loc[train_positions, col].median()
+num_block = all_df[num_cols].to_numpy(dtype=np.float32, copy=True)
+np.putmask(num_block, ~np.isfinite(num_block), np.nan)
 
-    if pd.isna(median):
-        median = 0.0
+train_block = num_block[train_positions]
 
-    all_df[col] = all_df[col].fillna(median)
+medians = np.nanmedian(train_block, axis=0)
+medians = np.where(np.isnan(medians), 0.0, medians).astype(np.float32)
 
-    mean = all_df.loc[train_positions, col].mean()
-    std = all_df.loc[train_positions, col].std()
+# Fill NaNs in place with per-column medians (broadcast across rows).
+nan_mask = np.isnan(num_block)
+if nan_mask.any():
+    col_idx = np.where(nan_mask)[1]
+    num_block[nan_mask] = medians[col_idx]
 
-    if pd.isna(mean):
-        mean = 0.0
+train_block = num_block[train_positions]
+means = train_block.mean(axis=0)
+stds = train_block.std(axis=0)
 
-    if pd.isna(std) or std == 0:
-        std = 1.0
+means = np.where(np.isnan(means), 0.0, means).astype(np.float32)
+stds = np.where(np.isnan(stds) | (stds == 0), 1.0, stds).astype(np.float32)
 
-    all_df[col] = ((all_df[col] - mean) / std).astype(np.float32)
+num_block -= means
+num_block /= stds
+
+all_df[num_cols] = num_block
+del num_block, train_block, nan_mask
+gc.collect()
 
 print("Numerical preprocessing done.")
 
@@ -545,56 +559,40 @@ class FraudSequenceDataset(Dataset):
         seq_len=10,
         has_labels=True
     ):
-        self.positions = positions
+        self.positions = np.asarray(positions)
         self.cat_array = cat_array
         self.num_array = num_array
         self.labels = labels
         self.group_start = group_start
         self.seq_len = seq_len
         self.has_labels = has_labels
+        self.n_cat = cat_array.shape[1]
+        self.n_num = num_array.shape[1]
 
     def __len__(self):
         return len(self.positions)
 
     def __getitem__(self, idx):
-        pos = self.positions[idx]
+        pos = int(self.positions[idx])
 
-        start = max(self.group_start[pos], pos - self.seq_len + 1)
+        start = max(int(self.group_start[pos]), pos - self.seq_len + 1)
         end = pos + 1
+        length = end - start
 
-        cats = self.cat_array[start:end]
-        nums = self.num_array[start:end]
+        cat_padded = np.zeros((self.seq_len, self.n_cat), dtype=np.int64)
+        num_padded = np.zeros((self.seq_len, self.n_num), dtype=np.float32)
 
-        length = len(cats)
+        cat_padded[:length] = self.cat_array[start:end]
+        num_padded[:length] = self.num_array[start:end]
 
-        cat_padded = np.zeros(
-            (self.seq_len, self.cat_array.shape[1]),
-            dtype=np.int64
-        )
-
-        num_padded = np.zeros(
-            (self.seq_len, self.num_array.shape[1]),
-            dtype=np.float32
-        )
-
-        cat_padded[:length] = cats
-        num_padded[:length] = nums
+        # from_numpy is a zero-copy view; torch.tensor() would duplicate the buffer.
+        cat_t = torch.from_numpy(cat_padded)
+        num_t = torch.from_numpy(num_padded)
 
         if self.has_labels:
-            label = self.labels[pos]
+            return cat_t, num_t, length, float(self.labels[pos])
 
-            return (
-                torch.tensor(cat_padded, dtype=torch.long),
-                torch.tensor(num_padded, dtype=torch.float32),
-                torch.tensor(length, dtype=torch.long),
-                torch.tensor(label, dtype=torch.float32)
-            )
-
-        return (
-            torch.tensor(cat_padded, dtype=torch.long),
-            torch.tensor(num_padded, dtype=torch.float32),
-            torch.tensor(length, dtype=torch.long)
-        )
+        return cat_t, num_t, length
 
 # =========================
 # 18. Model
@@ -714,39 +712,22 @@ holdout_ds = FraudSequenceDataset(
     has_labels=True
 )
 
-NUM_WORKERS = 0
+NUM_WORKERS = min(2, (os.cpu_count() or 1))
+PIN_MEMORY = torch.cuda.is_available()
 
-train_loader = DataLoader(
-    train_ds,
+loader_kwargs = dict(
     batch_size=BATCH_SIZE,
-    shuffle=True,
     num_workers=NUM_WORKERS,
-    pin_memory=torch.cuda.is_available()
+    pin_memory=PIN_MEMORY,
 )
+if NUM_WORKERS > 0:
+    loader_kwargs["persistent_workers"] = True
+    loader_kwargs["prefetch_factor"] = 2
 
-val_loader = DataLoader(
-    val_ds,
-    batch_size=BATCH_SIZE,
-    shuffle=False,
-    num_workers=NUM_WORKERS,
-    pin_memory=torch.cuda.is_available()
-)
-
-cal_loader = DataLoader(
-    cal_ds,
-    batch_size=BATCH_SIZE,
-    shuffle=False,
-    num_workers=NUM_WORKERS,
-    pin_memory=torch.cuda.is_available()
-)
-
-holdout_loader = DataLoader(
-    holdout_ds,
-    batch_size=BATCH_SIZE,
-    shuffle=False,
-    num_workers=NUM_WORKERS,
-    pin_memory=torch.cuda.is_available()
-)
+train_loader = DataLoader(train_ds, shuffle=True, **loader_kwargs)
+val_loader = DataLoader(val_ds, shuffle=False, **loader_kwargs)
+cal_loader = DataLoader(cal_ds, shuffle=False, **loader_kwargs)
+holdout_loader = DataLoader(holdout_ds, shuffle=False, **loader_kwargs)
 
 print("Train batches:", len(train_loader))
 print("Validation batches:", len(val_loader))
@@ -785,25 +766,25 @@ def evaluate_auc(model, loader):
     all_preds = []
     all_targets = []
 
-    with torch.no_grad():
+    use_amp = torch.cuda.is_available()
+
+    with torch.inference_mode():
         for cat_x, num_x, lengths, y_batch in loader:
             cat_x = cat_x.to(device, non_blocking=True)
             num_x = num_x.to(device, non_blocking=True)
             lengths = lengths.to(device, non_blocking=True)
-            y_batch = y_batch.to(device, non_blocking=True)
 
-            logits = model(cat_x, num_x, lengths)
-            probs = torch.sigmoid(logits)
+            with torch.cuda.amp.autocast(enabled=use_amp):
+                logits = model(cat_x, num_x, lengths)
+                probs = torch.sigmoid(logits.float())
 
-            all_preds.append(probs.detach().cpu().numpy())
-            all_targets.append(y_batch.detach().cpu().numpy())
+            all_preds.append(probs.cpu().numpy())
+            all_targets.append(y_batch.numpy())
 
     all_preds = np.concatenate(all_preds)
     all_targets = np.concatenate(all_targets)
 
-    auc = roc_auc_score(all_targets, all_preds)
-
-    return auc
+    return roc_auc_score(all_targets, all_preds)
 
 # =========================
 # 22. Train with progress bar + early stopping
@@ -814,6 +795,11 @@ from tqdm.auto import tqdm
 best_auc = -np.inf
 epochs_without_improvement = 0
 best_model_path = f"{BASE_PATH}/best_time_aware_gru.pt"
+
+# Mixed-precision training cuts GRU step time substantially on Tensor-Core GPUs
+# and is a no-op on CPU. GradScaler keeps fp16 gradients numerically stable.
+use_amp = torch.cuda.is_available()
+scaler = torch.cuda.amp.GradScaler(enabled=use_amp)
 
 for epoch in range(EPOCHS):
     model.train()
@@ -833,30 +819,28 @@ for epoch in range(EPOCHS):
         lengths = lengths.to(device, non_blocking=True)
         y_batch = y_batch.to(device, non_blocking=True)
 
-        optimizer.zero_grad()
+        optimizer.zero_grad(set_to_none=True)
 
-        logits = model(cat_x, num_x, lengths)
-        loss = criterion(logits, y_batch)
+        with torch.cuda.amp.autocast(enabled=use_amp):
+            logits = model(cat_x, num_x, lengths)
+            loss = criterion(logits, y_batch)
 
-        loss.backward()
-
-        torch.nn.utils.clip_grad_norm_(
-            model.parameters(),
-            max_norm=1.0
-        )
-
-        optimizer.step()
+        scaler.scale(loss).backward()
+        scaler.unscale_(optimizer)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+        scaler.step(optimizer)
+        scaler.update()
 
         batch_size = y_batch.size(0)
         total_loss += loss.item() * batch_size
         seen_samples += batch_size
 
-        running_loss = total_loss / seen_samples
-
-        progress_bar.set_postfix({
-            "batch_loss": f"{loss.item():.5f}",
-            "running_loss": f"{running_loss:.5f}"
-        })
+        if batch_idx % 20 == 0:
+            running_loss = total_loss / seen_samples
+            progress_bar.set_postfix({
+                "batch_loss": f"{loss.item():.5f}",
+                "running_loss": f"{running_loss:.5f}"
+            })
 
     train_loss = total_loss / len(train_ds)
 
@@ -922,7 +906,7 @@ print("Best validation AUC:", checkpoint["best_auc"])
 # =========================
 
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import roc_auc_score, log_loss, brier_score_loss
+from sklearn.metrics import log_loss, brier_score_loss
 
 def get_logits_and_targets(model, loader):
     model.eval()
@@ -930,15 +914,18 @@ def get_logits_and_targets(model, loader):
     all_logits = []
     all_targets = []
 
-    with torch.no_grad():
+    use_amp = torch.cuda.is_available()
+
+    with torch.inference_mode():
         for cat_x, num_x, lengths, y_batch in loader:
             cat_x = cat_x.to(device, non_blocking=True)
             num_x = num_x.to(device, non_blocking=True)
             lengths = lengths.to(device, non_blocking=True)
 
-            logits = model(cat_x, num_x, lengths)
+            with torch.cuda.amp.autocast(enabled=use_amp):
+                logits = model(cat_x, num_x, lengths)
 
-            all_logits.append(logits.cpu().numpy())
+            all_logits.append(logits.float().cpu().numpy())
             all_targets.append(y_batch.numpy())
 
     all_logits = np.concatenate(all_logits)
@@ -990,27 +977,23 @@ test_ds = FraudSequenceDataset(
     has_labels=False
 )
 
-test_loader = DataLoader(
-    test_ds,
-    batch_size=BATCH_SIZE,
-    shuffle=False,
-    num_workers=NUM_WORKERS,
-    pin_memory=torch.cuda.is_available()
-)
+test_loader = DataLoader(test_ds, shuffle=False, **loader_kwargs)
 
 model.eval()
 
 test_logits_list = []
+use_amp = torch.cuda.is_available()
 
-with torch.no_grad():
+with torch.inference_mode():
     for cat_x, num_x, lengths in test_loader:
         cat_x = cat_x.to(device, non_blocking=True)
         num_x = num_x.to(device, non_blocking=True)
         lengths = lengths.to(device, non_blocking=True)
 
-        logits = model(cat_x, num_x, lengths)
+        with torch.cuda.amp.autocast(enabled=use_amp):
+            logits = model(cat_x, num_x, lengths)
 
-        test_logits_list.append(logits.cpu().numpy())
+        test_logits_list.append(logits.float().cpu().numpy())
 
 test_logits = np.concatenate(test_logits_list)
 
@@ -1098,7 +1081,14 @@ print("Calibrated test max probability:      ", pct(test_preds_calibrated.max())
 # 31. Holdout accuracy check
 # =========================
 
-from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score, confusion_matrix, classification_report
+from sklearn.metrics import (
+    accuracy_score,
+    precision_score,
+    recall_score,
+    f1_score,
+    confusion_matrix,
+    classification_report,
+)
 
 # Use calibrated holdout probabilities
 # holdout_probs_calibrated already exists from your calibration section
@@ -1131,10 +1121,6 @@ print(classification_report(holdout_targets, holdout_pred_class, digits=4))
 # =========================
 # 32. Threshold tuning for higher recall
 # =========================
-
-from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score, confusion_matrix
-import pandas as pd
-import numpy as np
 
 thresholds = np.arange(0.01, 0.51, 0.01)
 
